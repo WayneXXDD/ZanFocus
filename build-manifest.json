@@ -1,0 +1,21 @@
+[
+  {
+    "Author": "WayneXXDD",
+    "RepoUrl": "https://github.com/WayneXXDD/ZanFocus",
+    "Name": "ZanFocus",
+    "InternalName": "ZanFocus",
+    "AssemblyVersion": "1.0.1.0",
+    "DalamudApiLevel": 15,
+    "ApplicableVersion": "any",
+    "IsTestingExclusive": false,
+    "Punchline": "PvP 武士斬鐵劍，優先選擇自身崩破覆蓋最多的落點。",
+    "Description": "使用 /zanfocus 開啟設定。預設關閉自動施放。請先關閉 PvPAuto 的武士斬鐵劍。最低人數預設 2，可使用無自身崩破的落點。僅限 PvP 任務。預估覆蓋不等於擊殺。可選擇斬鐵劍後自動嘗試猛擊。",
+    "Tags": [
+      "PvP",
+      "Samurai",
+      "Zantetsuken"
+    ],
+    "DownloadLinkInstall": "https://raw.githubusercontent.com/WayneXXDD/ZanFocus/plugin-repo/plugins/ZanFocus/latest.zip",
+    "DownloadLinkUpdate": "https://raw.githubusercontent.com/WayneXXDD/ZanFocus/plugin-repo/plugins/ZanFocus/latest.zip"
+  }
+]
