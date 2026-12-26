@@ -11,7 +11,9 @@ class IPlayerCharacter(uint id,float x,params Effect[] buffs)
     public ulong GameObjectId=>id;
     public nint Address=>(nint)id;
     public Vector3 Position=>new(x,0,0);
-    public bool IsDead=false,IsTargetable=true,IsCasting=false;
+    public bool IsDead=false,IsTargetable=true,FailCastRead;
+    public bool IsCasting { get => FailCastRead ? throw new InvalidOperationException("cast read") : casting; set => casting=value; }
+    private bool casting;
     public uint CurrentHp=100,MaxHp=100;
     public Effect[] StatusList=buffs;
 }
@@ -44,7 +46,14 @@ unsafe struct ActionManager {
 }
 class Client {public uint TerritoryType=1;}
 class Cfg {public bool Enabled=true,SmiteAfter=true,Anchors=true,Exclude=true,Logging=true; public int Minimum=2;}
-class Log { public void Information(string s) {} }
+class Log {
+    public readonly List<string> Lines=[];
+    public bool Fail;
+    public void Information(string s) {
+        if(Fail) throw new IOException("simulated log failure");
+        Lines.Add(s);
+    }
+}
 partial class Run {
     readonly Client client=new();
     const uint LB=29537;
@@ -54,7 +63,7 @@ partial class Run {
     readonly Dictionary<ConditionFlag,bool> flags=new(){{ConditionFlag.Casting,false}};
     readonly Dispatch fire=new();
     readonly Log log=new();
-    long next,logAt,lastSend,checkAt;
+    long next,lastSend,checkAt;
     bool conflict=false,accepted,other=false;
     int lastMarks,lastTotal;
     string status="";
@@ -127,5 +136,113 @@ partial class Run {
         FollowCheck(6,after:r=>set[4].CurrentHp=0);
         FollowCheck(6,after:r=>set[4].StatusList=[new(2413)]);
         Console.WriteLine($"PASS {count} scenarios, real Scan body, simulated game services");
+        CheckDiagnostics();
+    }
+
+    static unsafe void CheckDiagnostics()
+    {
+        int checks=0;
+        void Require(bool ok,string test) {
+            if(!ok) throw new Exception("Diagnostic check: "+test);
+            checks++;
+        }
+        var self=new IPlayerCharacter(999,0);
+        var mark=new Effect(3202);
+        var pair=new IPlayerCharacter[]{new(1,1,mark),new(2,2,mark)};
+        Run Start() {
+            *ActionManager.ptr=default;
+            var r=new Run();
+            r.objects.PlayerObjects=pair;
+            r.flags[ConditionFlag.Casting]=true;
+            self.IsCasting=self.FailCastRead=false;
+            self.StatusList=[];
+            return r;
+        }
+
+        // A single 35ms gate between two regular 750ms logs must be observable.
+        var a=Start();
+        a.objects.PlayerObjects=[pair[0]];
+        a.Scan(self,4000);
+        a.objects.PlayerObjects=pair;
+        a.Scan(self,4035);
+        Require(a.log.Lines.Count==2 && a.log.Lines[1].Contains("cast=start"),"short start");
+        a.flags[ConditionFlag.Casting]=false;
+        a.Scan(self,4070);
+        Require(a.log.Lines[2].Contains("cast=end exit=ready observedMs=35") &&
+            a.log.Lines[2].Contains("actorIdleSamples=1 castOnlySamples=1 idleOnlySamples=1 firstIdleOnlyMs=0"),"short end");
+        Require(a.log.Lines[3].Contains("submitted=True") && a.log.Lines[3].Contains("before=0 after=1") &&
+            ActionManager.ptr->calls==1 && a.next==4100,"submit and follow timing");
+
+        // Reproduce a sustained casting flag followed by a lost pair, with no action.
+        var b=Start();
+        b.Scan(self,5000);
+        self.IsCasting=true;
+        ActionManager.ptr->CastActionId=29530;
+        ActionManager.ptr->CastTimeElapsed=.5f;
+        ActionManager.ptr->CastTimeTotal=1.2f;
+        b.Scan(self,5035);
+        b.Scan(self,5300);
+        Require(b.log.Lines.Last().Contains("cast=change") && b.log.Lines.Last().Contains("actorCast=True castId=29530"),"actor transition");
+        b.objects.PlayerObjects=[..pair,new(3,3,mark),new(4,4,mark)];
+        b.Scan(self,6006);
+        b.objects.PlayerObjects=[pair[0]];
+        b.Scan(self,6995);
+        string end=b.log.Lines.Last();
+        Require(end.Contains("cast=end exit=below-min") && end.Contains("peak=4") &&
+            end.Contains("best=1") && end.Contains("samples=4") && !b.trace.Tracking && ActionManager.ptr->calls==0,"threshold loss");
+        b.Scan(self,7030);
+        Require(b.log.Lines.Last()==end,"one end per interval");
+
+        var c=Start();
+        self.StatusList=[new(3054)];
+        c.Scan(self,5000);
+        self.StatusList=[];
+        ActionManager.ptr->ActionQueued=true;
+        c.Scan(self,5035);
+        ActionManager.ptr->ActionQueued=false;
+        ActionManager.ptr->AnimationLock=.1f;
+        c.Scan(self,5070);
+        ActionManager.ptr->AnimationLock=0;
+        ActionManager.ptr->blocked=999;
+        c.Scan(self,5105);
+        c.objects.PlayerObjects=[];
+        c.Scan(self,5140);
+        Require(c.log.Lines.Last().Contains("exit=no-marks") && c.log.Lines.Last().Contains("castOnlySamples=0 idleOnlySamples=0") &&
+            c.log.Lines.Last().Contains("guardSamples=1 queuedSamples=1 lockSamples=1 statusSamples=1") &&
+            !c.trace.Tracking && ActionManager.ptr->calls==0,"guard, queue, lock, status are not cast-only");
+        c.objects.PlayerObjects=pair;
+        c.Scan(self,5200);
+        c.EndDiagnostic(5250,"inactive");
+        Require(!c.trace.Tracking && c.log.Lines.Last().Contains("exit=inactive"),"reset");
+
+        foreach(bool logging in new[]{true,false})
+        {
+            var r=Start();
+            r.cfg.Logging=logging;
+            for(int i=0;i<100;i++) r.Scan(self,5000+i*35);
+            Require(r.log.Lines.Count==(logging?5:0) && ActionManager.ptr->calls==0,"bounded log cadence");
+            r.flags[ConditionFlag.Casting]=false;
+            ActionManager.ptr->reject=true;
+            r.Scan(self,8500);
+            Require(!r.accepted && r.fire.Waiting(8799) && !r.fire.Waiting(8800) &&
+                (logging?r.log.Lines.Last().Contains("submitted=False"):r.log.Lines.Count==0),"rejected request");
+        }
+        var failed=Start();
+        failed.log.Fail=true;
+        failed.Scan(self,5000);
+        failed.flags[ConditionFlag.Casting]=false;
+        failed.Scan(self,5035);
+        Require(failed.accepted && ActionManager.ptr->calls==1,"log failure cannot prevent submission");
+        var unavailable=Start();
+        self.FailCastRead=true;
+        unavailable.flags[ConditionFlag.Casting]=false;
+        unavailable.Scan(self,5000);
+        Require(unavailable.accepted && ActionManager.ptr->calls==1 && unavailable.log.Lines.Count==0,"unavailable diagnostic input");
+        var d=Start();
+        d.flags[ConditionFlag.Casting]=false;
+        d.objects.Lost=true;
+        d.Scan(self,5000);
+        Require(d.log.Lines.Single().Contains("outcome=target-lost") && ActionManager.ptr->calls==0,"lost final target");
+        Console.WriteLine($"PASS {checks} diagnostic checks with the real Scan body");
     }
 }

@@ -41,7 +41,7 @@ public sealed class Plugin : IDalamudPlugin
     private readonly IFontHandle? font;
     private bool open, conflict=true, fault;
     private string status="待命";
-    private long next, checkAt, logAt, lastSend;
+    private long next, checkAt, lastSend;
     private int lastMarks, lastTotal;
     private bool accepted;
 
@@ -72,6 +72,7 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         framework.Update-=Update;
+        EndDiagnostic(Environment.TickCount64,"unload");
         pi.UiBuilder.Draw-=Draw;
         pi.UiBuilder.OpenConfigUi-=Show;
         pi.UiBuilder.OpenMainUi-=Show;
@@ -120,7 +121,12 @@ public sealed class Plugin : IDalamudPlugin
             }
             if(!cfg.SmiteAfter || !cfg.Enabled) pending=0;
             edit |= ImGui.Checkbox("記錄選人與施放判定到衛月日誌",ref cfg.Logging);
-            if(edit) { cfg.Minimum=Math.Clamp(cfg.Minimum,1,8); pi.SavePluginConfig(cfg); }
+            if(edit)
+            {
+                EndDiagnostic(Environment.TickCount64,"settings");
+                cfg.Minimum=Math.Clamp(cfg.Minimum,1,8);
+                pi.SavePluginConfig(cfg);
+            }
             ImGui.TextWrapped("比較當下所有可用落點，優先覆蓋最多自身崩破。達標即可出刀，不等下一波。範圍 5y，施放距離與視線由遊戲判定。");
             ImGui.Separator();
             ImGui.TextWrapped("目前狀態  "+(fault?"異常暫停，請查看日誌":!cfg.Enabled?"已關閉":conflict?"PvPAuto 衝突檢查":status));
@@ -146,8 +152,8 @@ public sealed class Plugin : IDalamudPlugin
             if((active || open) && now>=checkAt) { conflict=Blocked(); checkAt=now+1500; }
             if(!active || me==null || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
                 flags[ConditionFlag.OccupiedInCutSceneEvent] || flags[ConditionFlag.Mounted])
-            { pending=0; status="等待 PvP 任務內的武士可行動"; return; }
-            if(conflict) { pending=0; return; }
+            { pending=0; status="等待 PvP 任務內的武士可行動"; EndDiagnostic(now,"inactive"); return; }
+            if(conflict) { pending=0; EndDiagnostic(now,"conflict"); return; }
             if(pending!=0) { Follow(me,now); return; }
             if(fire.Waiting(now)) return;
             Scan(me,now);
@@ -155,6 +161,7 @@ public sealed class Plugin : IDalamudPlugin
         catch(Exception ex)
         {
             fault=true;
+            EndDiagnostic(now,"fault");
             log.Error(ex,"ZanFocus paused after error.");
         }
     }
@@ -162,7 +169,7 @@ public sealed class Plugin : IDalamudPlugin
     private unsafe void Scan(IPlayerCharacter me,long now)
     {
         var am=ActionManager.Instance();
-        if(am==null || me.Address==0 || me.EntityId==0) return;
+        if(am==null || me.Address==0 || me.EntityId==0) { EndDiagnostic(now,"unavailable"); return; }
         next=now+85;
         bool guard=false;
         foreach(var s in me.StatusList)
@@ -187,12 +194,12 @@ public sealed class Plugin : IDalamudPlugin
                 protectedTarget |= Selector.Protected(s.StatusId);
             }
             if(cfg.Exclude && protectedTarget) continue;
-            if(n==pool.Length) { status="超過掃描上限"; return; }
+            if(n==pool.Length) { status="超過掃描上限"; EndDiagnostic(now,"capacity"); return; }
             if(marked) marks++;
             addresses[n]=p.Address;
             pool[n++]=new(p.GameObjectId,pos,marked,protectedTarget,false);
         }
-        if(marks==0) { status="等待自身崩破"; return; }
+        if(marks==0) { status="等待自身崩破"; EndDiagnostic(now,"no-marks"); return; }
         next=now+35;
         for(int i=0;i<n;i++)
         {
@@ -217,16 +224,23 @@ public sealed class Plugin : IDalamudPlugin
         status=best.Id==0?"沒有可達落點":best.Marks<cfg.Minimum?"未達最低人數":
             gate.Reason ?? (result==0?"已就緒":"等待技能可用");
         bool ready=fire.Ready(now,best,cfg.Minimum,gate,result);
-        if(cfg.Logging && (ready || now>=logAt))
+        // Take the pre-action snapshot here, but defer formatting and logging until after UseAction.
+        Observation sample=default;
+        if(cfg.Logging)
         {
-            logAt=now+750;
-            log.Information($"[Zan] own={marks} best={best.Marks} total={best.Total} anchor={!best.Own && best.Id!=0} min={cfg.Minimum} status={result} guard={guard} conditionCast={gate.Casting} actorCast={me.IsCasting} castId={am->CastActionId} elapsed={am->CastTimeElapsed:F3} duration={am->CastTimeTotal:F3} lock={gate.Lock:F3} queued={gate.Queued} ready={ready}");
+            try
+            {
+                sample=new(now,marks,best,cfg.Minimum,gate,result,ready,
+                    me.IsCasting,am->CastActionId,am->CastTimeElapsed,am->CastTimeTotal,
+                    am->LastUsedActionSequence,am->LastHandledActionSequence);
+            }
+            catch(Exception) { EndDiagnostic(now,"snapshot-unavailable"); }
         }
-        if(!ready) return;
-        if(Blocked()) { conflict=true; checkAt=now+1500; return; }
+        if(!ready) { Report(sample); return; }
+        if(Blocked()) { conflict=true; checkAt=now+1500; Report(sample,"conflict"); return; }
         if(objects.SearchById(best.Id) is not IPlayerCharacter target || target.IsDead || !target.IsTargetable ||
-           target.Address==0 || target.GameObjectId!=best.Id ||
-           am->GetActionStatus(ActionType.Action,LB,best.Id)!=0) return;
+           target.Address==0 || target.GameObjectId!=best.Id) { Report(sample,"target-lost"); return; }
+        if(am->GetActionStatus(ActionType.Action,LB,best.Id)!=0) { Report(sample,"status-changed"); return; }
         var before=am->LastUsedActionSequence;
         var previous=am->LastHandledActionSequence;
         accepted=am->UseAction(ActionType.Action,LB,best.Id);
@@ -245,7 +259,32 @@ public sealed class Plugin : IDalamudPlugin
         fire.Sent(now,accepted);
         lastSend=now; lastMarks=best.Marks; lastTotal=best.Total;
         status=accepted?"已送出施放請求":"遊戲未受理";
-        if(cfg.Logging) log.Information($"[Zan] submitted={accepted} expectedMarks={best.Marks} expectedTotal={best.Total}");
+        if(cfg.Logging) Report(sample,accepted?"accepted":"rejected",am->LastUsedActionSequence);
+    }
+
+    private readonly Diagnostics trace=new();
+
+    private void EndDiagnostic(long now,string cause)
+    {
+        if(!cfg.Logging) { trace.Reset(); return; }
+        if(!trace.Tracking) return;
+        try
+        {
+            if(trace.End(now,cause) is { } line) log.Information(line);
+        }
+        catch(Exception) { trace.Reset(); } // A diagnostic failure must not pause the plugin.
+    }
+
+    private void Report(in Observation sample,string outcome="none",ushort? after=null)
+    {
+        if(!cfg.Logging || sample.Minimum==0) return;
+        try
+        {
+            if(trace.Observe(sample,outcome,after) is { } line) log.Information(line);
+            if(after.HasValue)
+                log.Information($"[Zan] submitted={accepted} expectedMarks={sample.Best.Marks} expectedTotal={sample.Best.Total} before={sample.Used} after={after} tick={sample.Now}");
+        }
+        catch(Exception) { trace.Reset(); }
     }
 
     private const uint Smite=43248;
