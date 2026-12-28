@@ -9,7 +9,8 @@ class IPlayerCharacter(uint id,float x,params Effect[] buffs)
 {
     public uint EntityId=>id;
     public ulong GameObjectId=>id;
-    public nint Address=>(nint)id;
+    public nint Address=>MissingAddress?0:(nint)id;
+    public bool MissingAddress;
     public Vector3 Position=>new(x,0,0);
     public bool IsDead=false,IsTargetable=true,FailCastRead;
     public bool IsCasting { get => FailCastRead ? throw new InvalidOperationException("cast read") : casting; set => casting=value; }
@@ -29,14 +30,21 @@ unsafe struct ActionManager {
     public static int GetActionInRangeOrLoS(uint id,NativeObject* me,NativeObject* p)=>(nint)p==98?1:0;
     public bool ActionQueued;
     public float AnimationLock,CastTimeElapsed,CastTimeTotal;
-    public uint CastActionId;
+    public uint CastActionId,QueuedActionId;
     public ulong blocked,used,smote;
     public ushort LastUsedActionSequence,LastHandledActionSequence;
     public bool cooldown, reject, lbMissing;
-    public bool IsRecastTimerActive(ActionType t,uint id)=>id==29537?!lbMissing:cooldown;
-    public int calls;
-    public uint GetActionStatus(ActionType t,uint id,ulong target)=>target==blocked || blocked==999?1u:0;
+    public bool IsRecastTimerActive(ActionType t,uint id) {
+        if(id==29537) { lbRecasts++; return !lbMissing; }
+        smiteRecasts++; return cooldown;
+    }
+    public int calls,smiteAttempts,smiteRecasts,lbRecasts,smiteStatuses;
+    public uint GetActionStatus(ActionType t,uint id,ulong target){
+        if(id==43248)smiteStatuses++;
+        return target==blocked || blocked==999?1u:0;
+    }
     public bool UseAction(ActionType t,uint id,ulong target){
+        if(id==43248)smiteAttempts++;
         if(reject) return false;
         LastUsedActionSequence++;
         if(id==43248){ if(smote!=0) throw new Exception("duplicate");smote=target; return true; }
@@ -67,7 +75,8 @@ partial class Run {
     bool conflict=false,accepted,other=false;
     int lastMarks,lastTotal;
     string status="";
-    bool Blocked()=>other;
+    Action? beforeFinalCheck;
+    bool Blocked() { beforeFinalCheck?.Invoke(); return other; }
     static unsafe void Main(){
         ActionManager am=default;
         ActionManager.ptr=&am;
@@ -137,6 +146,7 @@ partial class Run {
         FollowCheck(6,after:r=>set[4].StatusList=[new(2413)]);
         Console.WriteLine($"PASS {count} scenarios, real Scan body, simulated game services");
         CheckDiagnostics();
+        CheckSmite();
     }
 
     static unsafe void CheckDiagnostics()

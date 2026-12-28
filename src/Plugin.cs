@@ -72,6 +72,7 @@ public sealed class Plugin : IDalamudPlugin
     public void Dispose()
     {
         framework.Update-=Update;
+        if(pending!=0) EndFollow(Environment.TickCount64,"unload");
         EndDiagnostic(Environment.TickCount64,"unload");
         pi.UiBuilder.Draw-=Draw;
         pi.UiBuilder.OpenConfigUi-=Show;
@@ -104,7 +105,11 @@ public sealed class Plugin : IDalamudPlugin
             if(!visible) return;
             if(conflict) ImGui.TextWrapped("暫停中。請先關閉 PvPAuto 的武士斬鐵劍模組。若仍無法確認設定，將維持暫停。");
             bool edit=ImGui.Checkbox("自動施放斬鐵劍",ref cfg.Enabled);
-            if(edit) { pending=0; fault=false; checkAt=next=0; }
+            if(edit)
+            {
+                if(pending!=0) EndFollow(Environment.TickCount64,"settings");
+                fault=false; checkAt=next=0;
+            }
             ImGui.SameLine();
             ImGui.TextDisabled("僅限 PvP 任務內的武士");
             ImGui.Separator();
@@ -119,7 +124,7 @@ public sealed class Plugin : IDalamudPlugin
                 ImGui.TextWrapped("只在本插件出刀後，對原範圍內可攻擊且血量比例最低的敵人嘗試一次。");
                 ImGui.Unindent();
             }
-            if(!cfg.SmiteAfter || !cfg.Enabled) pending=0;
+            if(pending!=0 && (!cfg.SmiteAfter || !cfg.Enabled)) EndFollow(Environment.TickCount64,"settings");
             edit |= ImGui.Checkbox("記錄選人與施放判定到衛月日誌",ref cfg.Logging);
             if(edit)
             {
@@ -152,8 +157,15 @@ public sealed class Plugin : IDalamudPlugin
             if((active || open) && now>=checkAt) { conflict=Blocked(); checkAt=now+1500; }
             if(!active || me==null || flags[ConditionFlag.BetweenAreas] || flags[ConditionFlag.BetweenAreas51] ||
                 flags[ConditionFlag.OccupiedInCutSceneEvent] || flags[ConditionFlag.Mounted])
-            { pending=0; status="等待 PvP 任務內的武士可行動"; EndDiagnostic(now,"inactive"); return; }
-            if(conflict) { pending=0; EndDiagnostic(now,"conflict"); return; }
+            {
+                if(pending!=0) EndFollow(now,"inactive");
+                status="等待 PvP 任務內的武士可行動"; EndDiagnostic(now,"inactive"); return;
+            }
+            if(conflict)
+            {
+                if(pending!=0) EndFollow(now,"conflict");
+                EndDiagnostic(now,"conflict"); return;
+            }
             if(pending!=0) { Follow(me,now); return; }
             if(fire.Waiting(now)) return;
             Scan(me,now);
@@ -249,6 +261,7 @@ public sealed class Plugin : IDalamudPlugin
            am->LastUsedActionSequence!=previous)
         {
             sequence=am->LastUsedActionSequence;
+            lastWait=null;
             owner=me.EntityId;
             territory=client.TerritoryType;
             for(int i=0;i<n;i++)
@@ -282,7 +295,7 @@ public sealed class Plugin : IDalamudPlugin
         {
             if(trace.Observe(sample,outcome,after) is { } line) log.Information(line);
             if(after.HasValue)
-                log.Information($"[Zan] submitted={accepted} expectedMarks={sample.Best.Marks} expectedTotal={sample.Best.Total} before={sample.Used} after={after} tick={sample.Now}");
+                log.Information($"[Zan] submitted={accepted} expectedMarks={sample.Best.Marks} expectedTotal={sample.Best.Total} before={sample.Used} after={after} tick={sample.Now} smiteEnabled={cfg.SmiteAfter} smiteCandidates={pending}");
         }
         catch(Exception) { trace.Reset(); }
     }
@@ -293,27 +306,62 @@ public sealed class Plugin : IDalamudPlugin
     private ushort sequence;
     private uint owner,territory;
 
-    private void EndFollow(string reason)
+    // Keep only the last wait sample. No log per poll or extra action/status probes.
+    private string? lastWait;
+    private long lastWaitAt;
+    private void WaitForSmite(long now,string reason)
+    {
+        if(!cfg.Logging) return;
+        lastWait=reason;
+        lastWaitAt=now;
+    }
+
+    private void EndFollow(long now,string reason,ushort? used=null,uint? actionId=null,
+        uint? statusCode=null,bool? submitted=null,double? hp=null,ushort? after=null)
     {
         pending=0;
-        if(cfg.Logging) log.Information($"[Zan] Smite seq={sequence} {reason}");
+        if(!cfg.Logging) return;
+        try
+        {
+            // Report only the first failed check. A queue or sequence change alone
+            // cannot identify the caller, or prove that another action landed.
+            var text=new System.Text.StringBuilder(192);
+            var ci=System.Globalization.CultureInfo.InvariantCulture;
+            text.Append(ci,$"[Zan] Smite seq={sequence}");
+            if(submitted.HasValue) text.Append(ci,$" submitted={submitted} hp={hp:P1} after={after}");
+            text.Append(ci,$" reason={reason} tick={now} elapsedMs={now-lastSend}");
+            if(used.HasValue) text.Append(ci,$" used={used}");
+            if(actionId.HasValue) text.Append(ci,$" actionId={actionId}");
+            if(statusCode.HasValue) text.Append(ci,$" status={statusCode}");
+            if(lastWait!=null) text.Append(ci,$" lastWait={lastWait} lastWaitMs={lastWaitAt-lastSend}");
+            log.Information(text.ToString());
+        }
+        catch(Exception) { } // Failure to log a completed decision must not pause the plugin.
     }
 
     private unsafe void Follow(IPlayerCharacter me,long now)
     {
         if(pending==0) return;
-        if(!cfg.SmiteAfter || !cfg.Enabled || conflict || me.IsDead || me.EntityId!=owner ||
-           territory!=client.TerritoryType || now-lastSend>2200)
-        { EndFollow("expired or context changed"); return; }
+        if(!cfg.SmiteAfter || !cfg.Enabled) { EndFollow(now,"disabled"); return; }
+        if(conflict) { EndFollow(now,"conflict"); return; }
+        if(me.IsDead) { EndFollow(now,"dead"); return; }
+        if(me.EntityId!=owner) { EndFollow(now,"owner-changed"); return; }
+        if(territory!=client.TerritoryType) { EndFollow(now,"territory-changed"); return; }
+        if(now-lastSend>2200) { EndFollow(now,"expired"); return; }
         var am=ActionManager.Instance();
-        if(am==null || me.Address==0 || am->LastUsedActionSequence!=sequence || am->ActionQueued ||
-           flags[ConditionFlag.Casting] || am->IsRecastTimerActive(ActionType.Action,Smite))
-        { EndFollow("busy, cooldown or intervening action"); return; }
+        if(am==null) { EndFollow(now,"manager-unavailable"); return; }
+        if(me.Address==0) { EndFollow(now,"player-unavailable"); return; }
+        var used=am->LastUsedActionSequence;
+        if(used!=sequence) { EndFollow(now,"sequence-changed",used); return; }
+        if(am->ActionQueued) { EndFollow(now,"queued",used,cfg.Logging?am->QueuedActionId:null); return; }
+        if(flags[ConditionFlag.Casting]) { EndFollow(now,"casting",used,cfg.Logging?am->CastActionId:null); return; }
+        if(am->IsRecastTimerActive(ActionType.Action,Smite)) { EndFollow(now,"cooldown",used); return; }
         foreach(var s in me.StatusList)
-            if(s.StatusId is 3054 or 3673) { EndFollow("guard"); return; }
+            if(s.StatusId is 3054 or 3673) { EndFollow(now,"guard",used); return; }
         next=now+35;
-        if(am->LastHandledActionSequence!=sequence || am->AnimationLock>0 || !float.IsFinite(am->AnimationLock)) return;
-        if(!am->IsRecastTimerActive(ActionType.Action,LB)) return;
+        if(am->LastHandledActionSequence!=sequence) { WaitForSmite(now,"response"); return; }
+        if(am->AnimationLock>0 || !float.IsFinite(am->AnimationLock)) { WaitForSmite(now,"animation-lock"); return; }
+        if(!am->IsRecastTimerActive(ActionType.Action,LB)) { WaitForSmite(now,"lb-recast"); return; }
         ulong pick=0;
         double lowest=double.PositiveInfinity;
         for(int i=0;i<pending;i++)
@@ -331,13 +379,16 @@ public sealed class Plugin : IDalamudPlugin
             pick=p.GameObjectId;
             lowest=ratio;
         }
-        if(pick==0) return;
+        if(pick==0) { WaitForSmite(now,"no-target"); return; }
         pending=0;
-        if(Blocked()) { conflict=true; checkAt=now+1500; return; }
-        if(am->LastUsedActionSequence!=sequence || am->ActionQueued ||
-           am->GetActionStatus(ActionType.Action,Smite,pick)!=0) return;
+        if(Blocked()) { conflict=true; checkAt=now+1500; EndFollow(now,"final-conflict",used); return; }
+        used=am->LastUsedActionSequence;
+        if(used!=sequence) { EndFollow(now,"final-sequence-changed",used); return; }
+        if(am->ActionQueued) { EndFollow(now,"final-queued",used,cfg.Logging?am->QueuedActionId:null); return; }
+        var result=am->GetActionStatus(ActionType.Action,Smite,pick);
+        if(result!=0) { EndFollow(now,"final-status",used,statusCode:result); return; }
         bool sent=am->UseAction(ActionType.Action,Smite,pick);
         status=sent?"已送出猛擊請求":"猛擊未受理";
-        if(cfg.Logging) log.Information($"[Zan] Smite seq={sequence} submitted={sent} hp={lowest:P1}");
+        if(cfg.Logging) EndFollow(now,sent?"accepted":"rejected",used,submitted:sent,hp:lowest,after:am->LastUsedActionSequence);
     }
 }
